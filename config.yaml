@@ -198,6 +198,13 @@ proxies:
     cipher: aes-256-gcm
     password: 1234
     udp: true
+  - name: 内网   # 占位值；配置 server_url 后每次请求都会刷新为最新 IP / 端口
+    type: ss
+    server: 192.168.1.1
+    port: 11
+    cipher: aes-256-gcm
+    password: 1234
+    udp: true
 
 # --------------------- 代理组（全部本地定义，机场的组一律丢弃） ---------------------
 # 书写顺序 = 客户端 UI 里的显示顺序。"*" 展开为机场带来的全部节点（本地节点不参与展开）。
@@ -207,13 +214,15 @@ proxy-groups:
     proxies:
       - ♻️ 自动选择
       - "*"
-  - name: ♻️ 自动选择   # 自动选延迟最低的机场节点
+  - name: ♻️ 自动选择   # 自动选延迟最低的机场节点；节点一挂立即踢出换下一个
     type: url-test
     proxies:
       - "*"
     url: http://www.google-analytics.com/generate_204   # 探测地址（同机场）
-    interval: 300   # 探测间隔（秒）
-    tolerance: 50   # 延迟差在此范围内不切换，避免抖动
+    interval: 60    # 探测间隔（秒）：越短越能及时发现节点失效并切换，代价是探测请求更多
+    tolerance: 50   # 延迟差在此范围内不切换，避免抖动；与「失效即换」无关（失效是超时判定的）
+    timeout: 5      # 单次探测超时（秒）：超时就判为不可用，下一轮立即换下一个
+    lazy: false     # 不为用才测：启动即持续探测，节点刚挂就能被踢出
   - name: 🎯 全球直连
     type: select
     proxies:
