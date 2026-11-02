@@ -424,6 +424,12 @@ def control_int(control, key, default):
 
 def resolve_sub_url(requested, control):
     """把请求参数 sub_url 解析为真实订阅地址。
+
+    - 未传或为空：使用 config.yaml 中的 `sub_url`；
+    - `?sub_url=N`（1~5）：取 config.yaml 中的 `sub_urlN`（为空则回退 `sub_url`）；
+    - 数字超出 1~5：使用 `sub_url`；
+    - 传入完整地址（含非数字）：原样作为订阅地址，合法性由下游 `_url_is_safe`
+      把关（仅允许公网 http/https，内网/云元数据等地址会被拦截）。
     """
     requested = str(requested or '').strip()
     if not requested:
@@ -442,7 +448,8 @@ def resolve_sub_url(requested, control):
                      requested, SUB_URL_COUNT)
         return control.get('sub_url') or ''
 
-    return control.get('sub_url') or ''
+    # 非数字：视为完整订阅地址（合法性由下游 _url_is_safe 把关）
+    return requested
 
 
 # ===================== 安全：SSRF 防护 + 接口限流 =====================
@@ -725,16 +732,16 @@ def refresh_proxy_ip_port(control):
     url = control.get('server_url')
     if not url:
         return
-    if not _url_is_safe(url):
-        logging.error("拒绝刷新 Home IP（SSRF 防护拦截）：%s", url)
-        return
     try:
         headers = {}
         if basic_auth:
             encoded = base64.b64encode(basic_auth.encode('utf-8')).decode('utf-8')
             headers['Authorization'] = 'Basic ' + encoded
+        # server_url 是配置文件里由运维自己定义的可信地址（常用于内网/局域网服务
+        # 上报公网 IP），不受 SSRF 防护限制；默认不校验证书（兼容自签），
+        # 如需开启证书校验可在 config.yaml 设 verify_ssl: true
         resp = requests.get(url, headers=headers,
-                            verify=control.get('verify_ssl', True),
+                            verify=control.get('verify_ssl', False),
                             timeout=(5, 15))
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
@@ -863,7 +870,7 @@ def api():
     if not verify_password(request.args.get('password'), stored):
         return 'Hello World!'
 
-    verify_ssl = control.get('verify_ssl', True)
+    verify_ssl = control.get('verify_ssl', False)
     refresh_proxy_ip_port(control)
 
     sub_url = resolve_sub_url(request.args.get('sub_url'), control)
