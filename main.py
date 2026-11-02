@@ -27,8 +27,10 @@ import hmac
 import json
 import logging
 import os
+import ipaddress
 import re
 import secrets
+import socket
 import threading
 import time
 from copy import deepcopy
@@ -54,6 +56,10 @@ DEFAULT_CACHE_TTL = 60
 LOAD_WAIT_TIMEOUT = 3
 # 单次拉取超时：(连接, 读取)
 FETCH_TIMEOUT = (5, 50)
+
+# 接口防爆破：单 IP 在窗口内的请求上限（触发后直接拒绝，返回 429）
+RATE_LIMIT_MAX = 30
+RATE_LIMIT_WINDOW = 60  # 秒
 
 # 订阅地址：config.yaml 可配置 sub_url（默认）与 sub_url1 ~ sub_url5（备用）。
 # 请求 ?sub_url=N（1~5）选择第 N 个，未传或回退时使用 sub_url。
@@ -418,10 +424,6 @@ def control_int(control, key, default):
 
 def resolve_sub_url(requested, control):
     """把请求参数 sub_url 解析为真实订阅地址。
-
-    - `?sub_url=N`（1~5）：取 config.yaml 中的 sub_urlN；该项为空时回退 sub_url；
-    - 传入完整地址（含非数字）：直接使用，兼容旧用法；
-    - 数字超出 1~5 或未传：使用 sub_url。
     """
     requested = str(requested or '').strip()
     if not requested:
@@ -440,7 +442,65 @@ def resolve_sub_url(requested, control):
                      requested, SUB_URL_COUNT)
         return control.get('sub_url') or ''
 
-    return requested
+    return control.get('sub_url') or ''
+
+
+# ===================== 安全：SSRF 防护 + 接口限流 =====================
+def _client_ip():
+    """取真实客户端 IP（部署在反向代理后时优先用 X-Forwarded-For）。"""
+    fwd = request.headers.get('X-Forwarded-For', '')
+    if fwd:
+        return fwd.split(',')[0].strip()
+    return request.remote_addr or 'unknown'
+
+
+_rate_lock = threading.Lock()
+_rate_hits = {}            # ip -> [timestamp, ...]
+
+
+def _rate_limited(ip):
+    """单 IP 滑动窗口限流；超过上限返回 True（应拒绝）。"""
+    now = time.time()
+    with _rate_lock:
+        hits = _rate_hits.get(ip)
+        if hits is None:
+            hits = []
+            _rate_hits[ip] = hits
+        hits[:] = [t for t in hits if now - t < RATE_LIMIT_WINDOW]
+        if len(hits) >= RATE_LIMIT_MAX:
+            return True
+        hits.append(now)
+        return False
+
+
+def _url_is_safe(url):
+    if not url:
+        return False
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(url)
+    except Exception:
+        return False
+    if p.scheme not in ('http', 'https') or not p.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(p.hostname, None)
+    except Exception:
+        logging.warning("SSRF 防护：无法解析主机 %s，拒绝请求", p.hostname)
+        return False
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if (not ip.is_global or ip.is_private or ip.is_loopback
+                or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified):
+            logging.warning("SSRF 防护：目标 %s 解析到非公网地址 %s，拒绝请求",
+                            p.hostname, addr)
+            return False
+    return True
 
 
 # ===================== 订阅获取：后台加载 + 内存/文件缓存 =====================
@@ -510,10 +570,13 @@ def get_cached(sub_url):
         return deepcopy(cached['data']), cached['userinfo'], time.time() - cached['ts']
 
 
-def _fetch_and_cache(sub_url):
+def _fetch_and_cache(sub_url, verify_ssl=True):
     """加载线程主体：拉取机场订阅并更新缓存。失败时不改动任何缓存。"""
     try:
-        resp = requests.get(sub_url, headers=SUB_HEADER, verify=False,
+        if not _url_is_safe(sub_url):
+            logging.error("拒绝加载订阅（SSRF 防护拦截）：%s", sub_url)
+            return
+        resp = requests.get(sub_url, headers=SUB_HEADER, verify=verify_ssl,
                             timeout=FETCH_TIMEOUT)
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
@@ -536,7 +599,7 @@ def _fetch_and_cache(sub_url):
             ev.set()
 
 
-def trigger_load(sub_url):
+def trigger_load(sub_url, verify_ssl=True):
     """触发一次后台加载；正在加载中的订阅不重复触发。
 
     :return: 本次是否真的启动了新线程
@@ -549,7 +612,7 @@ def trigger_load(sub_url):
             return False
         ev = threading.Event()
         _load_done[sub_url] = ev
-        th = threading.Thread(target=_fetch_and_cache, args=(sub_url,),
+        th = threading.Thread(target=_fetch_and_cache, args=(sub_url, verify_ssl),
                               name='sub-loader', daemon=True)
         _loading[sub_url] = th
     logging.info("触发后台加载订阅: %s", sub_url)
@@ -571,7 +634,7 @@ def wait_load(sub_url, timeout=LOAD_WAIT_TIMEOUT):
     return ev.wait(timeout)
 
 
-def refresh_subscription(sub_url, control):
+def refresh_subscription(sub_url, control, verify_ssl=True):
     """按缓存优先策略取回用于合并的订阅配置，返回 (config|None, userinfo)。
 
     - 有缓存且上次加载距今小于 cache_ttl → 直接返回缓存（不等待）；
@@ -588,7 +651,7 @@ def refresh_subscription(sub_url, control):
         return data, userinfo
 
     # 缓存缺失或已超过 cache_ttl：触发加载并有限等待
-    trigger_load(sub_url)
+    trigger_load(sub_url, verify_ssl)
     started = time.time()
     finished = wait_load(sub_url, LOAD_WAIT_TIMEOUT)
     waited = time.time() - started
@@ -662,12 +725,17 @@ def refresh_proxy_ip_port(control):
     url = control.get('server_url')
     if not url:
         return
+    if not _url_is_safe(url):
+        logging.error("拒绝刷新 Home IP（SSRF 防护拦截）：%s", url)
+        return
     try:
         headers = {}
         if basic_auth:
             encoded = base64.b64encode(basic_auth.encode('utf-8')).decode('utf-8')
             headers['Authorization'] = 'Basic ' + encoded
-        resp = requests.get(url, headers=headers, verify=False, timeout=(5, 15))
+        resp = requests.get(url, headers=headers,
+                            verify=control.get('verify_ssl', True),
+                            timeout=(5, 15))
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
             logging.info("刷新 Home IP 失败，状态码: %s", resp.status_code)
@@ -696,7 +764,7 @@ def build_minimal_config(template):
     return deepcopy(template)
 
 
-def load_subscription(sub_url, control, template):
+def load_subscription(sub_url, control, template, verify_ssl=True):
     """获取待转换的订阅配置，返回 (config, userinfo)。
 
     缓存优先：命中新鲜缓存直接返回；否则触发后台加载并最多等 3 秒；
@@ -710,14 +778,14 @@ def load_subscription(sub_url, control, template):
         logging.info("未配置 sub_url，跳过订阅加载")
         return build_minimal_config(template), ''
 
-    config, userinfo = refresh_subscription(sub_url, control)
+    config, userinfo = refresh_subscription(sub_url, control, verify_ssl=verify_ssl)
     if config is None:
         return build_minimal_config(template), ''
     return config, userinfo
 
 
 # ===================== 第 4 步：订阅文件转换（合并入口） =====================
-def convert(sub_url, control, template):
+def convert(sub_url, control, template, verify_ssl=True):
     """根据本地配置转换订阅文件。
 
     转换规则（详见 merge.merge_configs）：
@@ -731,7 +799,7 @@ def convert(sub_url, control, template):
         logging.info("remove_keys / exclude_groups / merge_groups 已废弃"
                      "（输出只用本地配置），本次忽略")
 
-    remote, userinfo = load_subscription(sub_url, control, template)
+    remote, userinfo = load_subscription(sub_url, control, template, verify_ssl=verify_ssl)
 
     merged = merge.merge_configs(template, remote)
 
@@ -781,6 +849,11 @@ _load_cache_file()
 
 @app.route(API_PATH)
 def api():
+    ip = _client_ip()
+    if _rate_limited(ip):
+        logging.warning("接口请求过于频繁，已限流: %s", ip)
+        return 'Hello World!', 429
+
     control, template = load_local_config()
     stored = stored_password(control)
     if not stored:
@@ -790,10 +863,11 @@ def api():
     if not verify_password(request.args.get('password'), stored):
         return 'Hello World!'
 
+    verify_ssl = control.get('verify_ssl', True)
     refresh_proxy_ip_port(control)
 
     sub_url = resolve_sub_url(request.args.get('sub_url'), control)
-    clash_yaml, userinfo = convert(sub_url, control, template)
+    clash_yaml, userinfo = convert(sub_url, control, template, verify_ssl=verify_ssl)
     if clash_yaml is None:
         return 'Hello World!'
 
