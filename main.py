@@ -6,9 +6,9 @@
      - 有缓存且上次加载距今小于 cache_ttl（默认 60 秒）→ 直接用缓存，不等待；
      - 无缓存、或上次加载已超过 cache_ttl → 触发一次后台加载，并最多等待 3 秒
        （超时不等，有缓存就用缓存，无缓存则退化为本地最小配置）。
-  3. 缓存未命中且无订阅地址时，根据本地配置生成最小配置文件（仅本地节点，不含机场内容）；
-  4. 根据本地配置转换订阅文件：除代理节点外只使用本地配置，机场只贡献代理节点
-     （插入位置由本地配置中的 * 表达式指定）。
+  3. 缓存未命中且无订阅地址时，按本地模板生成最小配置（proxies 为空）；
+  4. 转换时只有代理节点取自机场订阅，其余顶层内容、代理组与规则全部取自本地配置。
+     本地代理组用 `*` 表达式指定把机场节点接到哪里。
 
 缓存策略要点：
   - **同一订阅同一时刻只允许一个加载线程**（加载中再次触发会被忽略）；
@@ -20,16 +20,13 @@ from gevent import monkey
 
 monkey.patch_all()
 
-import base64
 import errno
 import hashlib
-import hmac
 import json
 import logging
 import os
 import ipaddress
 import re
-import secrets
 import socket
 import threading
 import time
@@ -46,7 +43,6 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, 'config.yaml')
-HOME_CACHE_FILE = os.path.join(BASE_DIR, 'home_cache.yaml')
 # 机场配置缓存文件（成功拉取后落盘，进程重启后可直接命中，无需等首次拉取）
 SUBCACHE_FILE = os.path.join(BASE_DIR, 'sub_cache.json')
 
@@ -61,26 +57,23 @@ FETCH_TIMEOUT = (5, 50)
 RATE_LIMIT_MAX = 30
 RATE_LIMIT_WINDOW = 60  # 秒
 
-# 订阅地址：config.yaml 可配置 sub_url（默认）与 sub_url1 ~ sub_url5（备用）。
-# 请求 ?sub_url=N（1~5）选择第 N 个，未传或回退时使用 sub_url。
-SUB_URL_COUNT = 5
-SUB_URL_KEYS = ['sub_url'] + ['sub_url%d' % i for i in range(1, SUB_URL_COUNT + 1)]
-
 # 控制配置项（不会出现在输出的 Clash 配置中，合并前会被剥离）
 CONTROL_KEYS = {
     'api_path',                     # 订阅接口路径（修改需重启）
-    'password',                     # 【兼容旧配置】接口访问密码（明文，加载后自动升级为哈希）
-    'password_hash',                # 接口访问密码的哈希（pbkdf2_sha256$...，唯一推荐写法）
-    'basic_auth',                   # 动态更新 Home 节点 IP/端口 的基础认证 username:password
-    'server_url',                   # 获取 Home 节点最新 IP/端口 的服务地址
     'cache_ttl',                    # 机场配置缓存时长（秒，0 表示不过期）
-    # 以下三项已废弃：输出顶层 key 完全取自本地配置，无需再剥离；代理组与规则
-    # 也只取本地配置，无需再排除/合并机场的组。
+    'verify_ssl',                   # 拉取订阅时是否校验证书（默认 false）
+    # 以下均为废弃项：本地节点、访问密码、多订阅槽位都已移除。
     # 仍列在控制项中，只为把旧配置里的残留剥离掉，避免泄漏进输出的 Clash 配置。
+    'basic_auth',
+    'server_url',
     'remove_keys',
     'exclude_groups',
     'merge_groups',
-} | set(SUB_URL_KEYS)               # sub_url / sub_url1 ~ sub_url5
+    'password',
+    'password_hash',
+    'sub_url',
+    'sub_url1', 'sub_url2', 'sub_url3', 'sub_url4', 'sub_url5',
+}
 
 app = Flask(__name__)
 
@@ -172,12 +165,10 @@ def _mask_secret_value(m):
 
 
 def mask_secret_fields(s):
-    """把报文里形如 `password=xx` / `"new_password": "xx"` 的值抹成 `***`。
+    """把报文里形如 `password=xx` / `"api_token": "xx"` 的敏感值抹成 `***`。
 
-    请求日志是要长期留存（甚至外送）的明文文本，而登录表单、改密码接口、
-    订阅请求都带着口令：`Body=password=abc123` 会把口令原样写进日志 ——
-    相当于「换了个地方继续存明文」。所以**统一在写日志这一步**抹掉，
-    任何新接口只要字段名里带 password 就自动受益。
+    请求日志会长期留存甚至外送，统一在写日志这一步脱敏；任何新接口只要
+    字段名里带 password 就自动受益（当前服务本身已不使用访问密码）。
     """
     if not s:
         return s
@@ -191,62 +182,6 @@ def mask_secret_fields(s):
 _config_lock = threading.RLock()
 _config_cache = None      # (path, digest, control, template)
 _config_dirty = True      # 由网页界面置位，强制下次读取时重新加载
-
-
-# ===================== 访问密码：只保存哈希 =====================
-# config.yaml 会被界面读到、被备份、被 git 提交——明文口令一旦泄漏，
-# 等于把「订阅内容 + 配置编辑权」一起交出去。所以：
-#   - 配置里**只存哈希**：`password_hash: pbkdf2_sha256$迭代次数$salt$摘要`；
-#   - salt 每次随机：同一口令两次导出的哈希不同，拖库也凑不出彩虹表；
-#   - 迭代 20 万次：单次校验约 100ms，离线爆破成本高到不划算（stdlib 实现，无新依赖）；
-#   - **默认值为空**（未设置密码）：此时订阅接口一律拒绝，界面提示立即设置；
-#   - 旧配置里的明文 `password` 仍然认（否则升级就把自己锁在门外），
-#     但**首次加载就地改写成哈希**（见 migrate_legacy_password），明文不再落盘。
-PW_MIN_LEN = 8            # 新密码最短长度
-PW_MAX_LEN = 256
-PBKDF2_ITERATIONS = 200000
-_PW_ALGO = 'pbkdf2_sha256'
-_HASH_KEY = 'password_hash'
-_LEGACY_KEY = 'password'
-
-
-def hash_password(pw, iterations=PBKDF2_ITERATIONS):
-    """导出口令摘要：`pbkdf2_sha256$迭代次数$salt$摘要`（salt 每次随机）。"""
-    salt = secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac('sha256', pw.encode('utf-8'), salt, iterations)
-    return '%s$%d$%s$%s' % (_PW_ALGO, iterations,
-                            base64.b64encode(salt).decode('ascii'),
-                            base64.b64encode(dk).decode('ascii'))
-
-
-def verify_password(pw, stored):
-    """校验明文口令：匹配哈希格式的存储值，也认旧配置里的明文。
-
-    空口令、空存储值一律算失败：未设置密码时不能被 `?password=` 空值绕过。
-    """
-    stored = str(stored or '')
-    pw = pw or ''
-    if not stored:
-        return False
-    if '$' not in stored:
-        # 旧配置的明文口令（加载时已尝试自动升级，这里只做兜底）
-        return hmac.compare_digest(pw.encode('utf-8'), stored.encode('utf-8'))
-    try:
-        algo, iters, salt_b64, hash_b64 = stored.split('$', 3)
-        if algo != _PW_ALGO:
-            return False
-        salt = base64.b64decode(salt_b64)
-        want = base64.b64decode(hash_b64)
-    except Exception:
-        logging.warning("password_hash 无法解析，按校验失败处理")
-        return False
-    got = hashlib.pbkdf2_hmac('sha256', pw.encode('utf-8'), salt, int(iters))
-    return hmac.compare_digest(got, want)
-
-
-def stored_password(control):
-    """配置里已保存的密码串（哈希优先，兼容旧明文）；未设置时返回 ''。"""
-    return str(control.get(_HASH_KEY) or control.get(_LEGACY_KEY) or '')
 
 
 # os.replace 在这些 errno 上会失败但值得降级重试（其余照旧抛出）
@@ -318,50 +253,6 @@ def write_config_file(path, text):
     replace_file(tmp, path)
 
 
-def migrate_legacy_password(path, control):
-    """旧配置里的明文 `password` → `password_hash`（原地改写，明文不再落盘）。
-
-    只在「有明文、且尚没有哈希」时执行一次。行位置与行尾注释都保留，
-    界面上没有的字段也不会被整理掉；改写失败（配置只读挂载等）不影响本次使用
-    ——明文仍然有效，下次加载会再试一次。
-    """
-    plain = str(control.get(_LEGACY_KEY) or '')
-    if not plain or str(control.get(_HASH_KEY) or ''):
-        return control
-
-    hashed = hash_password(plain)
-    try:
-        with _config_lock:
-            with open(path, 'r', encoding='utf-8') as f:
-                text = f.read()
-            new_lines = []
-            replaced = False
-            for line in text.splitlines(keepends=True):
-                stripped = line.rstrip('\n').rstrip('\r')
-                # 只认 0 缩进的 `password:`：节点里的 `password: xxx` 是节点自己的东西
-                if not replaced and not line[:1].isspace() \
-                        and stripped.startswith(_LEGACY_KEY + ':'):
-                    idx = stripped.find(' #')
-                    comment = stripped[idx:] if idx >= 0 else ''
-                    new_lines.append('%s: %s%s\n' % (_HASH_KEY, hashed, comment))
-                    replaced = True
-                else:
-                    new_lines.append(line)
-            if not replaced:
-                return control
-            write_config_file(path, ''.join(new_lines))
-        logging.warning("检测到明文 password，已就地升级为 password_hash"
-                        "（%s 中不再保存明文）", os.path.basename(path))
-    except Exception as e:
-        logging.warning("明文密码升级为哈希失败，本次继续使用旧配置: %s", e)
-        return control
-
-    control = dict(control)
-    control.pop(_LEGACY_KEY, None)
-    control[_HASH_KEY] = hashed
-    return control
-
-
 def read_yaml_config(file_path):
     try:
         with open(file_path, 'r', encoding='utf-8') as f:
@@ -399,8 +290,6 @@ def load_local_config(path=CONFIG_FILE):
         raw = read_yaml_config(path) or {}
         control = {k: raw.get(k) for k in CONTROL_KEYS if k in raw}
         template = {k: v for k, v in raw.items() if k not in CONTROL_KEYS}
-        # 旧配置里的明文口令：就地升级为哈希（失败也不影响本次使用）
-        control = migrate_legacy_password(path, control)
         _config_cache = (path, digest, control, template)
         _config_dirty = False
         return control, template
@@ -420,36 +309,6 @@ def control_int(control, key, default):
     except (TypeError, ValueError):
         return default
     return val if val > 0 else default
-
-
-def resolve_sub_url(requested, control):
-    """把请求参数 sub_url 解析为真实订阅地址。
-
-    - 未传或为空：使用 config.yaml 中的 `sub_url`；
-    - `?sub_url=N`（1~5）：取 config.yaml 中的 `sub_urlN`（为空则回退 `sub_url`）；
-    - 数字超出 1~5：使用 `sub_url`；
-    - 传入完整地址（含非数字）：原样作为订阅地址，合法性由下游 `_url_is_safe`
-      把关（仅允许公网 http/https，内网/云元数据等地址会被拦截）。
-    """
-    requested = str(requested or '').strip()
-    if not requested:
-        return control.get('sub_url') or ''
-
-    if requested.isdigit():
-        idx = int(requested)
-        if 1 <= idx <= SUB_URL_COUNT:
-            url = control.get('sub_url%d' % idx) or ''
-            if url:
-                logging.info("按请求选择订阅地址: sub_url=%s -> sub_url%d", requested, idx)
-                return url
-            logging.info("sub_url%d 未配置，回退默认 sub_url", idx)
-            return control.get('sub_url') or ''
-        logging.info("请求的 sub_url=%s 超出 1~%d 范围，使用默认 sub_url",
-                     requested, SUB_URL_COUNT)
-        return control.get('sub_url') or ''
-
-    # 非数字：视为完整订阅地址（合法性由下游 _url_is_safe 把关）
-    return requested
 
 
 # ===================== 安全：SSRF 防护 + 接口限流 =====================
@@ -691,100 +550,29 @@ def fetch_remote(sub_url, ttl=DEFAULT_CACHE_TTL):
     return data, userinfo
 
 
-# ===================== Home 节点动态 IP =====================
-def load_home_cache():
-    # home_cache.yaml 初始可能不存在，缺失时静默返回空（不打印 ERROR）
-    try:
-        with open(HOME_CACHE_FILE, 'r', encoding='utf-8') as f:
-            return yaml.safe_load(f) or {}
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logging.error("读取 Home 缓存失败 %s: %s", HOME_CACHE_FILE, e)
-        return {}
-
-
-def save_home_cache(data):
-    try:
-        with open(HOME_CACHE_FILE, 'w', encoding='utf-8') as f:
-            yaml.dump(data, f, allow_unicode=True, sort_keys=False)
-    except Exception as e:
-        logging.error("写入 Home 缓存失败: %s", e)
-
-
-def apply_home_cache(template):
-    """将动态刷新的 Home 节点 IP/端口应用到本地模板（仅内存，不修改 config.yaml）。"""
-    home = load_home_cache()
-    if not home:
-        return
-    name = home.get('name')
-    for p in template.get('proxies') or []:
-        if p.get('name') == name:
-            if 'server' in home:
-                p['server'] = home['server']
-            if 'port' in home:
-                p['port'] = int(home['port'])
-
-
-def refresh_proxy_ip_port(control):
-    """从 server_url 获取 Home 节点最新 IP/端口并持久化到 home_cache.yaml。"""
-    basic_auth = control.get('basic_auth')
-    url = control.get('server_url')
-    if not url:
-        return
-    try:
-        headers = {}
-        if basic_auth:
-            encoded = base64.b64encode(basic_auth.encode('utf-8')).decode('utf-8')
-            headers['Authorization'] = 'Basic ' + encoded
-        # server_url 是配置文件里由运维自己定义的可信地址（常用于内网/局域网服务
-        # 上报公网 IP），不受 SSRF 防护限制；默认不校验证书（兼容自签），
-        # 如需开启证书校验可在 config.yaml 设 verify_ssl: true
-        resp = requests.get(url, headers=headers,
-                            verify=control.get('verify_ssl', False),
-                            timeout=(5, 15))
-        resp.encoding = 'utf-8'
-        if resp.status_code != 200:
-            logging.info("刷新 Home IP 失败，状态码: %s", resp.status_code)
-            return
-        data = resp.json()
-        ip = data.get('ip')
-        port = data.get('port')
-        if not ip or not port:
-            logging.info("刷新 Home IP 返回为空")
-            return
-        save_home_cache({'name': 'Home', 'server': ip, 'port': int(port)})
-        logging.info("刷新 Home IP 成功 -> %s:%s", ip, port)
-    except Exception as e:
-        logging.error("刷新 Home IP 异常: %s", e)
-
-
 # ===================== 生成最小配置文件 =====================
 def build_minimal_config(template):
-    """机场订阅与缓存都不可用时，根据本地配置生成最小配置文件。
+    """机场订阅与缓存都不可用时，根据本地模板生成最小配置文件。
 
-    本地模板本身就是最小可用配置：只含本地节点（Home）与本地代理组 / 规则，
-    不含任何机场内容。本地代理组里的 * 表达式在此分支展开为空，
-    组内保留其余本地成员（整组为空时兜底 DIRECT），客户端仍能正常分流。
+    模板里的代理组与规则原样保留；`proxies` 置空，组内 `*` 展开为空
+    （整组为空时兜底 DIRECT），客户端仍能正常分流。
     """
     logging.info("无订阅可用，根据本地配置生成最小配置文件")
-    return deepcopy(template)
+    minimal = deepcopy(template)
+    minimal['proxies'] = []   # 不再有本地节点；也避免旧配置里的节点被当成机场节点回灌
+    return minimal
 
 
 def load_subscription(sub_url, control, template, verify_ssl=True):
     """获取待转换的订阅配置，返回 (config, userinfo)。
 
     缓存优先：命中新鲜缓存直接返回；否则触发后台加载并最多等 3 秒；
-    始终无缓存（且无 sub_url）时退化为本地最小配置文件。
+    拉取始终无果时退化为本地最小配置文件（空节点列表）。
 
-    :param sub_url: 机场订阅地址（为空则跳过加载，直接生成最小配置文件）
+    :param sub_url: 请求传入的机场订阅地址（非空，由 API 层校验）
     :param control: 控制项配置（取 cache_ttl 作为加载节流间隔）
-    :param template: 本地配置模板（退化为最小配置时据此生成）
+    :param template: 本地配置模板（拉取失败时据此生成最小配置文件）
     """
-    if not sub_url:
-        logging.info("未配置 sub_url，跳过订阅加载")
-        return build_minimal_config(template), ''
-
     config, userinfo = refresh_subscription(sub_url, control, verify_ssl=verify_ssl)
     if config is None:
         return build_minimal_config(template), ''
@@ -797,11 +585,9 @@ def convert(sub_url, control, template, verify_ssl=True):
 
     转换规则（详见 merge.merge_configs）：
     - 输出顶层 key 完全取自本地配置，机场除代理节点外的内容一律丢弃；
-    - 代理节点 = 本地节点 + 机场节点（按 name 去重，本地同名优先）；
-    - 机场节点的插入位置由本地配置中的 merge.REMOTE_PROXIES 表达式（`*`）指定。
+    - 代理节点只来自机场订阅（本地不再定义节点）；
+    - 机场节点的接入位置由本地代理组中的 merge.REMOTE_PROXIES 表达式（`*`）指定。
     """
-    apply_home_cache(template)
-
     if any(control.get(k) for k in ('remove_keys', 'exclude_groups', 'merge_groups')):
         logging.info("remove_keys / exclude_groups / merge_groups 已废弃"
                      "（输出只用本地配置），本次忽略")
@@ -812,8 +598,8 @@ def convert(sub_url, control, template, verify_ssl=True):
 
     remote_count = len((remote or {}).get('proxies') or [])
     logging.info(
-        "转换完成，节点 %d 个（含机场 %d 个）/ 代理组 %d 个 / 规则 %d 条",
-        len(merged.get('proxies') or []), remote_count,
+        "转换完成，机场节点 %d 个 / 代理组 %d 个 / 规则 %d 条",
+        remote_count,
         len(merged.get('proxy-groups') or []),
         len(merged.get('rules') or []),
     )
@@ -862,18 +648,14 @@ def api():
         return 'Hello World!', 429
 
     control, template = load_local_config()
-    stored = stored_password(control)
-    if not stored:
-        # 没设密码时的默认行为是「一律拒绝」：宁可配不出来，也不能把订阅交给陌生人
-        logging.warning("未设置访问密码，订阅接口拒绝请求（请先在 config.yaml 中设置 password_hash）")
-        return 'Hello World!'
-    if not verify_password(request.args.get('password'), stored):
+
+    # 订阅地址完全由请求传入，config.yaml 中不再有默认订阅
+    sub_url = str(request.args.get('sub_url') or '').strip()
+    if not sub_url:
+        logging.warning("请求缺少 sub_url 参数，拒绝")
         return 'Hello World!'
 
     verify_ssl = control.get('verify_ssl', False)
-    refresh_proxy_ip_port(control)
-
-    sub_url = resolve_sub_url(request.args.get('sub_url'), control)
     clash_yaml, userinfo = convert(sub_url, control, template, verify_ssl=verify_ssl)
     if clash_yaml is None:
         return 'Hello World!'
